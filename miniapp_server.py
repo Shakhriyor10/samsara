@@ -9,6 +9,7 @@ import html
 import json
 import logging
 import io
+import itertools
 import os
 import re
 import secrets
@@ -34,7 +35,6 @@ INIT_DATA_MAX_AGE_SECONDS = 24 * 60 * 60
 ACTIVE_EVENT_SENDS: set[tuple[int, str, str, str]] = set()
 PTI_PHOTO_RETENTION_DAYS = 15
 EVENT_VIDEO_CACHE_DAYS = 6
-EVENT_VIDEO_CACHE_TASKS: dict[str, asyncio.Task] = {}
 EVENT_VIDEO_CACHE_RETRY_AFTER: dict[str, float] = {}
 CHAT_TITLE_CACHE_SECONDS = 10 * 60
 CHAT_TITLE_CACHE: dict[int, tuple[float, str]] = {}
@@ -163,37 +163,110 @@ async def store_event_video_cache(core, cache_key: str, event_timestamp: datetim
     return target
 
 
-async def prewarm_event_video(app: web.Application, account, event: dict) -> None:
+async def prewarm_event_video(app: web.Application, account, event: dict) -> Path | None:
+    """Prepare and cache an event's video; returns the cached file, or None if it is unavailable."""
     core = app["core"]
     stamp = core.event_timestamp(event)
     vehicle_id = event_vehicle_id(core, event)
     event_id = core.event_id(event)
     if not stamp or not vehicle_id or not event_id:
-        return
+        return None
     now = datetime.now(timezone.utc)
     stamp = stamp.astimezone(timezone.utc)
     if not now - timedelta(days=EVENT_VIDEO_CACHE_DAYS) <= stamp <= now + timedelta(minutes=5):
-        return
+        return None
     event_date = stamp.astimezone(core.ZoneInfo(core.EVENT_TIMEZONE)).date().isoformat()
     cache_key = event_video_cache_key(account.account_id, vehicle_id, event_id, event_date)
-    if find_cached_event_video(core, cache_key):
-        return
-    semaphore: asyncio.Semaphore = app["event_video_cache_semaphore"]
-    async with semaphore:
-        if find_cached_event_video(core, cache_key):
-            return
-        try:
-            content = await prepare_event_video(core, event, account)
-            await store_event_video_cache(core, cache_key, stamp, content)
-            EVENT_VIDEO_CACHE_RETRY_AFTER.pop(cache_key, None)
-            logger.info("Pre-cached safety-event video %s for Alerts", event_id)
-        except Exception:
-            EVENT_VIDEO_CACHE_RETRY_AFTER[cache_key] = asyncio.get_running_loop().time() + 30 * 60
-            logger.info("Could not pre-cache safety-event video %s; it will load on demand", event_id, exc_info=True)
+    cached = find_cached_event_video(core, cache_key)
+    if cached:
+        return cached
+    try:
+        content = await prepare_event_video(core, event, account)
+        path = await store_event_video_cache(core, cache_key, stamp, content)
+        EVENT_VIDEO_CACHE_RETRY_AFTER.pop(cache_key, None)
+        logger.info("Cached safety-event video %s for Alerts", event_id)
+        return path
+    except Exception:
+        EVENT_VIDEO_CACHE_RETRY_AFTER[cache_key] = asyncio.get_running_loop().time() + 30 * 60
+        logger.info("Could not cache safety-event video %s; it will be retried later", event_id, exc_info=True)
+        return None
+
+
+VIDEO_PRIORITY_OPENED = 0
+VIDEO_PRIORITY_BACKGROUND = 1
+
+
+class EventVideoJobs:
+    """Two workers prepare event videos by priority: the event an admin opens (priority 0) jumps
+    ahead of background caching for the rest of the Alerts list (priority 1)."""
+
+    def __init__(self, app: web.Application, workers: int = 2) -> None:
+        self.app = app
+        self.queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
+        self.jobs: dict[str, dict] = {}
+        self.order = itertools.count()
+        self.workers = [asyncio.create_task(self._work()) for _ in range(workers)]
+
+    def request(self, key: str, account, event: dict, priority: int) -> asyncio.Future:
+        job = self.jobs.get(key)
+        if job is None:
+            job = {"future": asyncio.get_running_loop().create_future(), "priority": priority,
+                   "running": False, "account": account, "event": event}
+            self.jobs[key] = job
+        elif job["running"] or priority >= job["priority"]:
+            return job["future"]
+        # A higher-priority copy goes in front; the old queue entry is skipped when it comes up.
+        job["priority"] = priority
+        self.queue.put_nowait((priority, next(self.order), key))
+        return job["future"]
+
+    def prioritize(self, key: str) -> asyncio.Future | None:
+        job = self.jobs.get(key)
+        if job is None:
+            return None
+        return self.request(key, job["account"], job["event"], VIDEO_PRIORITY_OPENED)
+
+    async def _work(self) -> None:
+        while True:
+            priority, _, key = await self.queue.get()
+            job = self.jobs.get(key)
+            if job is None or job["running"] or priority != job["priority"]:
+                continue
+            job["running"] = True
+            path = None
+            try:
+                path = await prewarm_event_video(self.app, job["account"], job["event"])
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("Event video preparation failed", exc_info=True)
+            finally:
+                self.jobs.pop(key, None)
+                if not job["future"].done():
+                    job["future"].set_result(path)
+
+    async def close(self) -> None:
+        for worker in self.workers:
+            worker.cancel()
+        await asyncio.gather(*self.workers, return_exceptions=True)
+        for job in self.jobs.values():
+            if not job["future"].done():
+                job["future"].set_result(None)
+        self.jobs.clear()
+
+
+_VIDEO_JOBS: EventVideoJobs | None = None
+
+
+def video_jobs(app: web.Application) -> EventVideoJobs:
+    global _VIDEO_JOBS
+    if _VIDEO_JOBS is None:
+        _VIDEO_JOBS = EventVideoJobs(app)
+    return _VIDEO_JOBS
 
 
 def schedule_event_video_prewarm(app: web.Application, account, event: dict) -> None:
-    """Start caching an event's video in the background; best effort, it never fails the request."""
+    """Queue caching of an event's video in the background; best effort, it never fails the request."""
     try:
         _schedule_event_video_prewarm(app, account, event)
     except Exception:
@@ -209,18 +282,13 @@ def _schedule_event_video_prewarm(app: web.Application, account, event: dict) ->
         return
     event_date = stamp.astimezone(core.ZoneInfo(core.EVENT_TIMEZONE)).date().isoformat()
     key = event_video_cache_key(account.account_id, vehicle_id, event_id, event_date)
-    if find_cached_event_video(core, key) or key in app["event_video_cache_tasks"]:
+    if find_cached_event_video(core, key):
         return
     retry_after = EVENT_VIDEO_CACHE_RETRY_AFTER.get(key, 0)
     if retry_after > asyncio.get_running_loop().time():
         return
     EVENT_VIDEO_CACHE_RETRY_AFTER.pop(key, None)
-    task = asyncio.create_task(prewarm_event_video(app, account, event))
-    app["event_video_cache_tasks"][key] = task
-    task.add_done_callback(
-        lambda finished, cache_key=key, tasks=app["event_video_cache_tasks"]:
-        tasks.pop(cache_key, None) if tasks.get(cache_key) is finished else None
-    )
+    video_jobs(app).request(key, account, event, VIDEO_PRIORITY_BACKGROUND)
 
 
 async def media_retention_worker(app: web.Application) -> None:
@@ -236,8 +304,6 @@ async def media_retention_worker(app: web.Application) -> None:
 
 
 async def start_media_retention(app: web.Application) -> None:
-    app["event_video_cache_tasks"] = EVENT_VIDEO_CACHE_TASKS
-    app["event_video_cache_semaphore"] = asyncio.Semaphore(2)
     app["media_retention_task"] = asyncio.create_task(media_retention_worker(app))
     pending_videos = asyncio.create_task(pti_reports.normalize_pending_videos(app["core"]))
     app.setdefault("pti_report_tasks", set()).add(pending_videos)
@@ -245,7 +311,11 @@ async def start_media_retention(app: web.Application) -> None:
 
 
 async def stop_media_retention(app: web.Application) -> None:
-    video_tasks = [*app.get("event_video_cache_tasks", {}).values(), *app.get("pti_report_tasks", set())]
+    global _VIDEO_JOBS
+    if _VIDEO_JOBS is not None:
+        await _VIDEO_JOBS.close()
+        _VIDEO_JOBS = None
+    video_tasks = list(app.get("pti_report_tasks", set()))
     for video_task in video_tasks:
         video_task.cancel()
     if video_tasks:
@@ -1704,8 +1774,9 @@ async def api_event_video(request: web.Request) -> web.Response:
     event_date = request.query.get("date", "")
     cache_key = event_video_cache_key(account_id, vehicle_id, selected_event_id, event_date)
     cached_path = find_cached_event_video(core, cache_key) if event_date else None
-    pending = request.app["event_video_cache_tasks"].get(cache_key)
-    if cached_path is None and pending is not None:
+    # An event that is still queued for background caching moves to the front.
+    pending = video_jobs(request.app).prioritize(cache_key) if cached_path is None else None
+    if pending is not None:
         await asyncio.shield(pending)
         cached_path = find_cached_event_video(core, cache_key)
     if cached_path is not None:
@@ -1744,13 +1815,85 @@ async def api_event_video(request: web.Request) -> web.Response:
     )
 
 
+# A <video> element cannot send the Telegram auth header, so the API hands out a link signed with the
+# bot token that is valid for 15 minutes. The player then streams the cached file with range requests:
+# playback starts after the first few hundred kilobytes instead of after the whole download.
+EVENT_VIDEO_LINK_SECONDS = 15 * 60
+
+
+def _video_link_key(bot_token: str) -> bytes:
+    return hashlib.sha256(b"event-video-link:" + bot_token.encode()).digest()
+
+
+def sign_event_video_link(bot_token: str, cache_key: str) -> str:
+    payload = f"{cache_key}.{int(time.time()) + EVENT_VIDEO_LINK_SECONDS}"
+    signature = hmac.new(_video_link_key(bot_token), payload.encode(), hashlib.sha256).hexdigest()
+    return f"/event-video/{payload}.{signature}.mp4"
+
+
+def read_event_video_link(bot_token: str, token: str) -> str | None:
+    """Return the cache key a link points to, or None if it is forged or expired."""
+    match = re.fullmatch(r"([0-9a-f]{64})\.(\d{9,12})\.([0-9a-f]{64})", token)
+    if not match:
+        return None
+    cache_key, expires, signature = match.groups()
+    expected = hmac.new(_video_link_key(bot_token), f"{cache_key}.{expires}".encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature, expected) or int(expires) < time.time():
+        return None
+    return cache_key
+
+
+async def api_event_video_link(request: web.Request) -> web.Response:
+    """Ready: a streaming link. Preparing: 202, ask again shortly. Older than the cache window: use /video."""
+    await require_admin(request)
+    account_id = request.match_info["account_id"]
+    vehicle_id = request.match_info["vehicle_id"]
+    selected_event_id = request.match_info["event_id"]
+    core = request.app["core"]
+    bot: Bot = request.app["bot"]
+    account = next((item for item in core.ACCOUNTS if item.account_id == account_id), None)
+    if account is None:
+        raise web.HTTPNotFound(text="Company not found")
+    event_date = request.query.get("date", "")
+    if not event_date:
+        return web.json_response({"status": "direct"})
+    cache_key = event_video_cache_key(account_id, vehicle_id, selected_event_id, event_date)
+    if find_cached_event_video(core, cache_key):
+        return web.json_response({"status": "ready", "url": sign_event_video_link(bot.token, cache_key)})
+    jobs = video_jobs(request.app)
+    if jobs.prioritize(cache_key) is not None:
+        return web.json_response({"status": "preparing"}, status=202)
+    if EVENT_VIDEO_CACHE_RETRY_AFTER.get(cache_key, 0) > asyncio.get_running_loop().time():
+        raise web.HTTPNotFound(text="Video is unavailable for this safety event")
+    event = await get_event_for_date(core, request, account, vehicle_id, selected_event_id)
+    if event is None:
+        raise web.HTTPNotFound(text="Safety event not found in the selected date range")
+    stamp = core.event_timestamp(event)
+    now = datetime.now(timezone.utc)
+    if not stamp or not now - timedelta(days=EVENT_VIDEO_CACHE_DAYS) <= stamp.astimezone(timezone.utc) <= now + timedelta(minutes=5):
+        return web.json_response({"status": "direct"})
+    jobs.request(cache_key, account, event, VIDEO_PRIORITY_OPENED)
+    return web.json_response({"status": "preparing"}, status=202)
+
+
+async def stream_event_video(request: web.Request) -> web.StreamResponse:
+    cache_key = read_event_video_link(request.app["bot"].token, request.match_info["token"])
+    path = find_cached_event_video(request.app["core"], cache_key) if cache_key else None
+    if path is None:
+        raise web.HTTPNotFound(text="This video link has expired; reopen the event")
+    # FileResponse answers Range requests, so the player can start early and seek.
+    return web.FileResponse(path, headers={
+        "Cache-Control": f"private, max-age={EVENT_VIDEO_LINK_SECONDS}",
+        "Content-Type": "video/mp4",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
 def create_app(bot: Bot, core) -> web.Application:
     ensure_pti_schema(core)
     app = web.Application(client_max_size=32 * 1024 * 1024, middlewares=[compression_middleware])
     app["bot"] = bot
     app["core"] = core
-    app["event_video_cache_tasks"] = EVENT_VIDEO_CACHE_TASKS
-    app["event_video_cache_semaphore"] = asyncio.Semaphore(2)
     app.on_startup.append(start_media_retention)
     app.on_cleanup.append(stop_media_retention)
     app.router.add_get("/", index)
@@ -1778,5 +1921,7 @@ def create_app(bot: Bot, core) -> web.Application:
     app.router.add_delete("/api/trucks/{account_id}/{vehicle_id}/groups/{chat_id}", api_remove_truck_group)
     app.router.add_get("/api/trucks/{account_id}/{vehicle_id}/events", api_truck_events)
     app.router.add_get("/api/trucks/{account_id}/{vehicle_id}/events/{event_id}/video", api_event_video)
+    app.router.add_get("/api/trucks/{account_id}/{vehicle_id}/events/{event_id}/video-link", api_event_video_link)
+    app.router.add_get("/event-video/{token}.mp4", stream_event_video)
     app.router.add_post("/api/trucks/{account_id}/{vehicle_id}/events/{event_id}/send", api_send_event)
     return app

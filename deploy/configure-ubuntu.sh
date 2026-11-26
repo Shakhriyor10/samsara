@@ -2,7 +2,7 @@
 set -euo pipefail
 
 DOMAIN="baw-sam.uz"
-EXPECTED_IPV4="77.83.206.140"
+EXPECTED_IPV4="189.74.100.180"
 APP_DIR="/var/www/samsara"
 VENV_DIR="$APP_DIR/.venv"
 STATE_DIR="/var/lib/samsara"

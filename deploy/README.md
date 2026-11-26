@@ -4,7 +4,7 @@ The bot listens on `127.0.0.1:8080`. Nginx is the public HTTPS endpoint and Cert
 
 ## Before connecting
 
-- Create an `A` record for `baw-sam.uz` pointing to `77.83.206.140`.
+- Create an `A` record for `baw-sam.uz` pointing to `189.74.100.180`.
 - Remove any stale `AAAA` record unless IPv6 is configured on the server.
 - Allow inbound TCP ports 22, 80, and 443 in the server/provider firewall.
 - The server should run a supported Ubuntu release with systemd and root/sudo access.
