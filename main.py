@@ -1762,16 +1762,24 @@ def prune_alert_outbox() -> None:
         conn.execute("DELETE FROM alert_outbox WHERE status != 'pending' AND created_at < ?", (cutoff,))
 
 
+# How long a stopping bot lets alerts being sent and open web requests finish. Keep the sum of all
+# grace periods below systemd's 90-second stop timeout.
+SHUTDOWN_GRACE_SECONDS = 20
+
+
 async def alert_dispatcher(bot: Bot) -> None:
     """Deliver owed alerts: up to two events at a time, each to all of its groups at once."""
     busy: set[tuple[str, str]] = set()
     slots = asyncio.Semaphore(2)
     last_prune = 0.0
+    deliveries: set[asyncio.Task] = set()
+    stopping = False
 
     async def run(key: tuple[str, str], rows: list[dict[str, Any]]) -> None:
         try:
             async with slots:
-                await process_event_alerts(bot, rows)
+                if not stopping:
+                    await process_event_alerts(bot, rows)
         except Exception:
             logger.exception("Safety alert delivery failed unexpectedly for event %s", key[1])
             for row in rows:
@@ -1780,23 +1788,35 @@ async def alert_dispatcher(bot: Bot) -> None:
             busy.discard(key)
             ALERT_WAKE.set()
 
-    while True:
-        try:
-            for key, rows in (await asyncio.to_thread(due_alerts, set(busy))).items():
-                busy.add(key)
-                asyncio.create_task(run(key, rows))
-            if time.monotonic() - last_prune > 3600:
-                last_prune = time.monotonic()
-                await asyncio.to_thread(prune_alert_outbox)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("Could not read the safety alert queue; will retry")
-        try:
-            await asyncio.wait_for(ALERT_WAKE.wait(), timeout=10)
-        except asyncio.TimeoutError:
-            pass
-        ALERT_WAKE.clear()
+    try:
+        while True:
+            try:
+                for key, rows in (await asyncio.to_thread(due_alerts, set(busy))).items():
+                    busy.add(key)
+                    delivery = asyncio.create_task(run(key, rows))
+                    deliveries.add(delivery)
+                    delivery.add_done_callback(deliveries.discard)
+                if time.monotonic() - last_prune > 3600:
+                    last_prune = time.monotonic()
+                    await asyncio.to_thread(prune_alert_outbox)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Could not read the safety alert queue; will retry")
+            try:
+                await asyncio.wait_for(ALERT_WAKE.wait(), timeout=10)
+            except asyncio.TimeoutError:
+                pass
+            ALERT_WAKE.clear()
+    finally:
+        # Let alerts that are being sent finish, so a restart neither loses nor repeats them.
+        # Whatever is left stays pending in alert_outbox and goes out after the restart.
+        stopping = True
+        if deliveries:
+            _, unfinished = await asyncio.wait(set(deliveries), timeout=SHUTDOWN_GRACE_SECONDS)
+            for delivery in unfinished:
+                delivery.cancel()
+            await asyncio.gather(*unfinished, return_exceptions=True)
 
 
 async def admin_command(message: Message) -> None:
@@ -2290,6 +2310,19 @@ async def pti_reminder_worker(bot: Bot) -> None:
         await asyncio.sleep(300)
 
 
+async def run_until_first_exit(*coroutines) -> None:
+    """Run everything until one returns or fails, then cancel the rest and wait for it to stop."""
+    tasks = [asyncio.create_task(coroutine) for coroutine in coroutines]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def main() -> None:
     global ACCOUNTS
     ACCOUNTS = configured_accounts()
@@ -2324,7 +2357,9 @@ async def main() -> None:
     dispatcher.callback_query.register(history_callback, F.data.startswith("hist:"))
     from aiohttp import web as aiohttp_web
     from miniapp_server import create_app
-    web_runner = aiohttp_web.AppRunner(create_app(bot, sys.modules[__name__]))
+    web_runner = aiohttp_web.AppRunner(
+        create_app(bot, sys.modules[__name__]), shutdown_timeout=SHUTDOWN_GRACE_SECONDS
+    )
     try:
         await web_runner.setup()
         web_site = aiohttp_web.TCPSite(web_runner, WEBAPP_HOST, WEBAPP_PORT)
@@ -2342,7 +2377,9 @@ async def main() -> None:
         workers = [samsara_worker(bot, account) for account in ACCOUNTS]
         workers.append(alert_dispatcher(bot))
         workers.append(pti_reminder_worker(bot))
-        await asyncio.gather(dispatcher.start_polling(bot), *workers)
+        # Polling returns on SIGTERM; run_until_first_exit then stops the endless workers. The Telegram
+        # session stays open so deliveries in progress can finish; it is closed below.
+        await run_until_first_exit(dispatcher.start_polling(bot, close_bot_session=False), *workers)
     finally:
         await web_runner.cleanup()
         await close_samsara_session()

@@ -316,6 +316,10 @@ async def stop_media_retention(app: web.Application) -> None:
         await _VIDEO_JOBS.close()
         _VIDEO_JOBS = None
     video_tasks = list(app.get("pti_report_tasks", set()))
+    # An interrupted PTI report is not resent after a restart, so give reports time to finish.
+    reports = [task for task in video_tasks if task.get_name().startswith("pti-report-")]
+    if reports:
+        await asyncio.wait(reports, timeout=30)
     for video_task in video_tasks:
         video_task.cancel()
     if video_tasks:

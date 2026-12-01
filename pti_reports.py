@@ -78,7 +78,9 @@ def submission_items(
 
 def schedule_report(app, submission_id: str) -> None:
     tasks: set[asyncio.Task] = app.setdefault("pti_report_tasks", set())
-    task = asyncio.create_task(send_pti_report(app["bot"], app["core"], submission_id))
+    task = asyncio.create_task(
+        send_pti_report(app["bot"], app["core"], submission_id), name=f"pti-report-{submission_id}"
+    )
     tasks.add(task)
     task.add_done_callback(tasks.discard)
 
