@@ -564,6 +564,9 @@ async def api_trucks(request: web.Request) -> web.Response:
         assignment_rows = conn.execute(
             "SELECT account_id, truck_id, chat_id FROM group_trucks ORDER BY chat_id"
         ).fetchall()
+        group_types = {int(chat_id): core.parse_alert_types(types) for chat_id, types in conn.execute(
+            "SELECT chat_id, alert_types FROM bot_groups"
+        )}
         driver_rows = conn.execute(
             "SELECT telegram_user_id, telegram_name, account_id, truck_id FROM driver_accounts"
         ).fetchall()
@@ -624,7 +627,8 @@ async def api_trucks(request: web.Request) -> web.Response:
                 "ptiOverdue": pti_statuses.get((account.account_id, vehicle_id), {}).get("overdue", False),
                 "ptiInvalidated": pti_statuses.get((account.account_id, vehicle_id), {}).get("invalidated", False),
                 "groups": [
-                    {"id": str(group_id), "name": group_names.get(group_id, fallback)}
+                    {"id": str(group_id), "name": group_names.get(group_id, fallback),
+                     "alertTypes": group_types.get(group_id, list(core.DEFAULT_ALERT_TYPES))}
                     for group_id, fallback in raw_groups
                 ],
             })
@@ -1401,7 +1405,29 @@ async def api_add_truck_group(request: web.Request) -> web.Response:
             notified = True
         except Exception:
             logger.warning("Linked truck %s to group %s but could not post the notice", vehicle_id, chat_id, exc_info=True)
-    return web.json_response({"group": {"id": str(chat_id), "name": title}, "notified": notified})
+    return web.json_response({
+        "group": {"id": str(chat_id), "name": title, "alertTypes": core.group_alert_types(chat_id)},
+        "notified": notified,
+    })
+
+
+async def api_group_alert_types(request: web.Request) -> web.Response:
+    """Set which safety event types a Telegram group receives (for every truck linked to it)."""
+    await require_admin(request)
+    core = request.app["core"]
+    try:
+        chat_id = int(request.match_info["chat_id"])
+        payload = await request.json()
+    except (ValueError, json.JSONDecodeError, web.HTTPBadRequest) as error:
+        raise web.HTTPBadRequest(text="Invalid request") from error
+    types = payload.get("types") if isinstance(payload, dict) else None
+    if not isinstance(types, list) or not all(isinstance(item, str) and item in core.ALERT_TYPES for item in types):
+        raise web.HTTPBadRequest(text="Unknown event type")
+    try:
+        saved = core.save_group_alert_types(chat_id, types)
+    except ValueError as error:
+        raise web.HTTPBadRequest(text=str(error)) from error
+    return web.json_response({"groupId": str(chat_id), "alertTypes": saved})
 
 
 async def api_remove_truck_group(request: web.Request) -> web.Response:
@@ -1904,6 +1930,7 @@ def create_app(bot: Bot, core) -> web.Application:
     app.router.add_get("/api/me", api_me)
     app.router.add_get("/api/trucks", api_trucks)
     app.router.add_get("/api/groups", api_bot_groups)
+    app.router.add_put("/api/groups/{chat_id}/alert-types", api_group_alert_types)
     app.router.add_post("/api/trucks/{account_id}/{vehicle_id}/driver", api_attach_driver)
     app.router.add_delete("/api/trucks/{account_id}/{vehicle_id}/driver", api_remove_driver)
     app.router.add_post("/api/trucks/{account_id}/{vehicle_id}/pti/notify", api_notify_truck_driver)

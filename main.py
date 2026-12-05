@@ -1,4 +1,4 @@
-"""Telegram notifications for Samsara harsh-braking safety events."""
+"""Telegram notifications for Samsara safety events (harsh braking, crashes, forward collision warnings)."""
 
 from __future__ import annotations
 
@@ -59,6 +59,15 @@ HISTORY_EVENT_LISTS: dict[int, list[dict[str, Any]]] = {}
 HISTORY_SELECTED_TRUCK: dict[int, str] = {}
 HISTORY_TRUCK_PAGE: dict[int, int] = {}
 SETUP_SESSIONS: dict[int, dict[str, Any]] = {}
+
+# Safety event types (Samsara behavior labels) the bot can post to groups, most serious first.
+# Each group chooses its own; a group that never chose gets harsh braking only.
+ALERT_TYPES: dict[str, tuple[str, str]] = {
+    "Crash": ("💥", "Crash"),
+    "ForwardCollisionWarning": ("⚠️", "Forward Collision Warning"),
+    "Braking": ("🚨", "Harsh Braking"),
+}
+DEFAULT_ALERT_TYPES = ("Braking",)
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -142,6 +151,9 @@ def init_state() -> None:
             "CREATE TABLE IF NOT EXISTS bot_groups (chat_id INTEGER PRIMARY KEY, title TEXT NOT NULL, "
             "chat_type TEXT NOT NULL, is_member INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL)"
         )
+        if "alert_types" not in {row[1] for row in conn.execute("PRAGMA table_info(bot_groups)")}:
+            # Comma-separated ALERT_TYPES keys; NULL means DEFAULT_ALERT_TYPES.
+            conn.execute("ALTER TABLE bot_groups ADD COLUMN alert_types TEXT")
         conn.execute(
             "INSERT OR IGNORE INTO bot_groups(chat_id, title, chat_type, is_member, updated_at) "
             "SELECT DISTINCT chat_id, CAST(chat_id AS TEXT), 'supergroup', 1, ? FROM group_trucks",
@@ -267,6 +279,48 @@ def save_group_trucks(chat_id: int, account_id: str, trucks: list[dict[str, Any]
         )
 
 
+def parse_alert_types(value: str | None) -> list[str]:
+    if value is None:
+        return list(DEFAULT_ALERT_TYPES)
+    chosen = set(value.split(","))
+    return [key for key in ALERT_TYPES if key in chosen]
+
+
+def group_alert_types(chat_id: int) -> list[str]:
+    with sqlite3.connect(STATE_DB) as conn:
+        row = conn.execute("SELECT alert_types FROM bot_groups WHERE chat_id = ?", (chat_id,)).fetchone()
+    return parse_alert_types(row[0] if row else None)
+
+
+def save_group_alert_types(chat_id: int, types: list[str] | set[str], title: str | None = None) -> list[str]:
+    chosen = [key for key in ALERT_TYPES if key in set(types)]
+    if not chosen:
+        raise ValueError("Choose at least one event type")
+    with sqlite3.connect(STATE_DB) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO bot_groups(chat_id, title, chat_type, is_member, updated_at) VALUES(?, ?, 'supergroup', 1, ?)",
+            (chat_id, (title or str(chat_id))[:255], utc_iso(datetime.now(timezone.utc))),
+        )
+        conn.execute("UPDATE bot_groups SET alert_types = ? WHERE chat_id = ?", (",".join(chosen), chat_id))
+    return chosen
+
+
+def event_labels(event: dict[str, Any]) -> list[str]:
+    """Samsara behavior labels of an event; one event can carry several (for example Crash and Braking)."""
+    behavior = event.get("behaviorLabels")
+    items = behavior if isinstance(behavior, list) else [behavior] if isinstance(behavior, dict) else []
+    labels = [str(item.get("label") or item.get("name")) for item in items if isinstance(item, dict) and (item.get("label") or item.get("name"))]
+    if not labels and first_value(event, "behaviorLabel"):
+        labels = [str(first_value(event, "behaviorLabel"))]
+    return labels
+
+
+def event_alert_type(event: dict[str, Any]) -> str:
+    """The most serious alert type the event carries; Braking for events without a known label."""
+    labels = set(event_labels(event))
+    return next((key for key in ALERT_TYPES if key in labels), "Braking")
+
+
 def get_checkpoint(account: SamsaraAccount) -> datetime:
     key = "checkpoint" if account.account_id == "1" else f"checkpoint:{account.account_id}"
     with sqlite3.connect(STATE_DB) as conn:
@@ -349,7 +403,7 @@ async def get_events(session: aiohttp.ClientSession, account: SamsaraAccount, st
         "startTime": utc_iso(start),
         "endTime": utc_iso(end),
         "queryByTimeField": "updatedAtTime",
-        "behaviorLabels": "Braking",
+        "behaviorLabels": ",".join(ALERT_TYPES),
         "includeAsset": "true",
         "includeDriver": "true",
     }
@@ -705,17 +759,12 @@ def event_caption(event: dict[str, Any]) -> str:
     driver_username = driver.get("username") if isinstance(driver, dict) else None
     if driver_username and driver_name != "Not assigned in Samsara":
         driver_name = f"{driver_name} (@{driver_username})"
-    behavior = event.get("behaviorLabels")
-    if isinstance(behavior, list):
-        label = next((item.get("name") or item.get("label") for item in behavior if isinstance(item, dict)), None)
-    elif isinstance(behavior, dict):
-        label = behavior.get("name") or behavior.get("label")
-    else:
-        label = None
-    label = label or first_value(event, "behaviorLabel", "type") or "Harsh braking"
+    labels = event_labels(event)
+    label = ", ".join(ALERT_TYPES[item][1] if item in ALERT_TYPES else item for item in labels) or "Harsh Braking"
     timestamp = format_event_time(event)
+    icon, title = ALERT_TYPES[event_alert_type(event)]
 
-    lines = ["🚨 <b>Safety Alert: Harsh Braking</b>", f"🚚 Truck: {html.escape(str(vehicle_name))}"]
+    lines = [f"{icon} <b>Safety Alert: {html.escape(title)}</b>", f"🚚 Truck: {html.escape(str(vehicle_name))}"]
     lines.append(f"👤 Driver: {html.escape(str(driver_name))}")
     lines.append(f"🕒 Date & Time: {html.escape(timestamp)}")
     lines.append(f"📌 Event: {html.escape(str(label))}")
@@ -1562,12 +1611,14 @@ def enqueue_event_alerts(event: dict[str, Any], account: SamsaraAccount) -> int:
     if not identifier or not vehicle_id:
         logger.warning("Skipping safety event without an ID or vehicle: %s", identifier or event)
         return 0
+    labels = set(event_labels(event)) or {"Braking"}
     now, payload, added = utc_iso(datetime.now(timezone.utc)), json.dumps(event), 0
     with sqlite3.connect(STATE_DB) as conn:
-        chats = [row[0] for row in conn.execute(
-            "SELECT DISTINCT chat_id FROM group_trucks WHERE account_id = ? AND truck_id = ?",
+        chats = [chat_id for chat_id, types in conn.execute(
+            "SELECT DISTINCT g.chat_id, b.alert_types FROM group_trucks g LEFT JOIN bot_groups b ON b.chat_id = g.chat_id "
+            "WHERE g.account_id = ? AND g.truck_id = ?",
             (account.account_id, vehicle_id),
-        )]
+        ) if labels & set(parse_alert_types(types))]
         for chat_id in chats:
             if conn.execute(
                 "SELECT 1 FROM sent_events WHERE event_id = ?", (f"{account.account_id}:{chat_id}:{identifier}",)
@@ -1624,6 +1675,9 @@ def move_group_chat(old_chat_id: int, new_chat_id: int) -> None:
             "UPDATE OR IGNORE alert_outbox SET chat_id = ? WHERE chat_id = ? AND status = 'pending'",
             (new_chat_id, old_chat_id),
         )
+        types = conn.execute("SELECT alert_types FROM bot_groups WHERE chat_id = ?", (old_chat_id,)).fetchone()
+    if types and types[0]:
+        save_group_alert_types(new_chat_id, parse_alert_types(types[0]))
     remember_bot_group(old_chat_id, None, "group", False)
     logger.warning("Telegram group %s became supergroup %s; moved its trucks and pending alerts", old_chat_id, new_chat_id)
 
@@ -1967,6 +2021,15 @@ def setup_keyboard(chat_id: int, offset: int = 0) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def alert_types_keyboard(chat_id: int) -> InlineKeyboardMarkup:
+    chosen = SETUP_SESSIONS.get(chat_id, {}).get("types", set())
+    rows = [[InlineKeyboardButton(
+        text=f"{'✅' if key in chosen else '▫️'} {icon} {name}", callback_data=f"setup:type:{key}"
+    )] for key, (icon, name) in ALERT_TYPES.items()]
+    rows.append([InlineKeyboardButton(text="💾 Save event types", callback_data="setup:types")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 async def setup_command(message: Message) -> None:
     if message.chat.type == "private":
         await message.answer("Add the bot to the desired group, then run /setup there.")
@@ -2031,8 +2094,25 @@ async def setup_callback(callback: CallbackQuery) -> None:
         selected = session["selected"]
         chosen = [truck for truck in session["trucks"] if str(truck.get("id")) in selected]
         save_group_trucks(chat_id, session["account_id"], chosen)
+        SETUP_SESSIONS[chat_id] = {"types": set(group_alert_types(chat_id))}
+        await edit_text_with_retry(
+            callback.message,
+            f"✅ Trucks saved for this group: <b>{len(chosen)}</b>.\n\n"
+            "Which safety events should this group receive? Tap to turn a type on or off, then save.",
+            reply_markup=alert_types_keyboard(chat_id),
+        )
+    elif parts[1] == "type" and "types" in session:
+        types = session["types"]
+        types.symmetric_difference_update({parts[2]} & set(ALERT_TYPES))
+        await edit_reply_markup_with_retry(callback.message, reply_markup=alert_types_keyboard(chat_id))
+    elif parts[1] == "types" and "types" in session:
+        if not session["types"]:
+            await callback.message.answer("Choose at least one event type.")
+            return
+        saved = save_group_alert_types(chat_id, session["types"], callback.message.chat.title)
         del SETUP_SESSIONS[chat_id]
-        await edit_text_with_retry(callback.message, f"✅ Trucks saved for this group: <b>{len(chosen)}</b>.")
+        names = ", ".join(f"{ALERT_TYPES[key][0]} {ALERT_TYPES[key][1]}" for key in saved)
+        await edit_text_with_retry(callback.message, f"✅ This group will receive: <b>{html.escape(names)}</b>.")
 
 
 def history_truck_keyboard(chat_id: int, offset: int = 0) -> InlineKeyboardMarkup:

@@ -1,6 +1,6 @@
 # Samsara Safety Alerts for Telegram
 
-An aiogram v3 bot that monitors one or two Samsara organizations. A bot administrator selects the Samsara organization and trucks for each Telegram group. The bot sends alerts for `Braking` safety events on selected trucks, including the truck, driver, location, date and time, and available camera video.
+An aiogram v3 bot that monitors one or two Samsara organizations. A bot administrator selects the Samsara organization and trucks for each Telegram group, and which safety events the group receives: harsh braking (`Braking`, the default), crashes (`Crash`) and forward collision warnings (`ForwardCollisionWarning`). The bot sends alerts for those events on selected trucks, including the truck, driver, location, date and time, and available camera video.
 
 ## Setup
 
